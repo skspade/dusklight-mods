@@ -24,8 +24,7 @@
 // (GI_add.rgb, AO_mul) in one draw and the blend state combines both with the scene:
 // out = GI + dst * AO (Add mode) or out = GI * (1 - dst) + dst * AO (Screen mode, default).
 //
-// Service-only: gfx/camera/config/ui/resource/log, plus a HARD dependency on the Depth to Normal
-// provider mod (receiver normal AND every march sample's emitter normal come from it).
+// Camera, authored normals and snapshots come from the upstream mod services.
 //
 // The framework WGSL in res/ derives from Bevy Engine's SSAO (MIT OR Apache-2.0) and Intel
 // XeGTAO (MIT); see res/licenses/ and the headers of each shader.
@@ -37,6 +36,7 @@
 #include "mods/svc/config.h"
 #include "mods/svc/gfx.h"
 
+#include "capture.h"
 #include "gfx_normal_compat.h"
 #include "gfx_scene_pass.h"
 #include "mods/svc/log.h"
@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
@@ -63,6 +64,7 @@ IMPORT_SERVICE(GfxService, svc_gfx);
 IMPORT_SERVICE(CameraService, svc_camera);
 namespace {
 
+ConfigVarHandle g_cvarCapture = 0;
 ConfigVarHandle g_cvarEnabled = 0;
 ConfigVarHandle g_cvarGiEnabled = 0;
 ConfigVarHandle g_cvarGiIntensity = 0;
@@ -167,6 +169,7 @@ struct TargetViews {
     WGPUTextureView giNoisy = nullptr;
     WGPUTextureView depthDifferences = nullptr;
     WGPUTextureView giFinal = nullptr;
+    WGPUTextureView giScratch = nullptr;
     WGPUTextureView historyColor[2] = {};
     WGPUTextureView historyDepth[2] = {};
     WGPUTextureView emissive = nullptr;  // prev-frame emissive delta (full res, linear)
@@ -188,7 +191,8 @@ struct Targets {
     WGPUTexture giNoisy = nullptr;
     WGPUTexture depthDifferences = nullptr;
     WGPUTexture giFinal = nullptr;
-    // Temporal ping-pong: rgba16float (GI.rgb, AO) + r32float (normalized view depth).
+    WGPUTexture giScratch = nullptr;
+    // Temporal ping-pong: rgba16float (GI.rgb, AO) + r32float (signed view depth).
     WGPUTexture historyColor[2] = {};
     WGPUTexture historyDepth[2] = {};
     // Emissive delta (fire, fairy glow): written at FRAME_BEFORE_HUD, read by the NEXT frame's
@@ -233,7 +237,7 @@ struct SsilvbUniforms {
     float projection[16];
     float inverse_projection[16];
     float reproject[16];
-    float view_from_world[16];  // rotates the Depth to Normal provider's world normal into view
+    float view_from_world[16];  // world-to-view rotation for the environment probe
     float size[2];
     float inv_size[2];
     float depth_scale[2];
@@ -283,7 +287,7 @@ static_assert(sizeof(SsilvbUniforms) % 16 == 0);
 struct ComputePayload {
     WGPUTextureView depth;       // frame-pooled scene depth snapshot
     WGPUTextureView sceneColor;  // frame-pooled scene color snapshot (light input)
-    WGPUTextureView sceneNormal;   // Depth to Normal provider output (frame-valid)
+    WGPUTextureView sceneNormal;   // view-space scene normals (frame-valid)
     const TargetViews* views;    // mod-owned view table; retire keeps it alive across frames
     uint32_t uniform_offset;
     uint32_t uniform_size;
@@ -306,7 +310,7 @@ struct CompositePayload {
     WGPUTextureView preprocessedDepth;  // chain MIP0 (depth-aware upscale weights)
     WGPUTextureView sceneDepth;         // raw snapshot
     WGPUTextureView sceneColor;         // raw snapshot (receiver albedo proxy + debug view)
-    WGPUTextureView sceneNormal;          // provider normals (debug view)
+    WGPUTextureView sceneNormal;          // authored normals (debug view)
     WGPUTextureView colorChain;         // linear light MIPs (debug view)
     WGPUTextureView envProbe;           // environment ambient cube (debug view)
     uint32_t uniform_offset;
@@ -602,6 +606,7 @@ void release_targets(Targets& targets) {
         releaseView(targets.views->giNoisy);
         releaseView(targets.views->depthDifferences);
         releaseView(targets.views->giFinal);
+        releaseView(targets.views->giScratch);
         releaseView(targets.views->historyColor[0]);
         releaseView(targets.views->historyColor[1]);
         releaseView(targets.views->historyDepth[0]);
@@ -620,6 +625,7 @@ void release_targets(Targets& targets) {
     releaseTexture(targets.giNoisy);
     releaseTexture(targets.depthDifferences);
     releaseTexture(targets.giFinal);
+    releaseTexture(targets.giScratch);
     releaseTexture(targets.historyColor[0]);
     releaseTexture(targets.historyColor[1]);
     releaseTexture(targets.historyDepth[0]);
@@ -645,7 +651,8 @@ void tick_retired_targets() {
 }
 
 bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_t fullHeight) {
-    if (g_targets.width == width && g_targets.height == height) {
+    if (g_targets.width == width && g_targets.height == height &&
+        g_targets.fullWidth == fullWidth && g_targets.fullHeight == fullHeight) {
         return true;
     }
     if (g_targets.width != 0) {
@@ -658,7 +665,7 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
                                           WGPUTexture& outTexture) {
         WGPUTextureDescriptor texDesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
         texDesc.label = {label, WGPU_STRLEN};
-        texDesc.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
+        texDesc.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
         texDesc.size = {w, h, 1};
         texDesc.format = format;
         texDesc.mipLevelCount = mipCount;
@@ -679,6 +686,8 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
                   width, height, g_targets.depthDifferences) &&
               createStorageTexture("SSILVB final", WGPUTextureFormat_RGBA16Float, 1, width,
                   height, g_targets.giFinal) &&
+              createStorageTexture("SSILVB denoise scratch", WGPUTextureFormat_RGBA16Float, 1, width,
+                  height, g_targets.giScratch) &&
               createStorageTexture("SSILVB history color 0", WGPUTextureFormat_RGBA16Float, 1,
                   fullWidth, fullHeight, g_targets.historyColor[0]) &&
               createStorageTexture("SSILVB history color 1", WGPUTextureFormat_RGBA16Float, 1,
@@ -721,6 +730,7 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
         v.colorChainAll = wgpuTextureCreateView(g_targets.colorChain, nullptr);
         v.giNoisy = wgpuTextureCreateView(g_targets.giNoisy, nullptr);
         v.depthDifferences = wgpuTextureCreateView(g_targets.depthDifferences, nullptr);
+        v.giScratch = wgpuTextureCreateView(g_targets.giScratch, nullptr);
         v.giFinal = wgpuTextureCreateView(g_targets.giFinal, nullptr);
         v.historyColor[0] = wgpuTextureCreateView(g_targets.historyColor[0], nullptr);
         v.historyColor[1] = wgpuTextureCreateView(g_targets.historyColor[1], nullptr);
@@ -733,7 +743,7 @@ bool ensure_targets(uint32_t width, uint32_t height, uint32_t fullWidth, uint32_
         v.probe[0] = wgpuTextureCreateView(g_targets.probe[0], nullptr);
         v.probe[1] = wgpuTextureCreateView(g_targets.probe[1], nullptr);
         ok = v.preprocessedDepthAll != nullptr && v.colorChainAll != nullptr &&
-             v.giNoisy != nullptr && v.depthDifferences != nullptr && v.giFinal != nullptr &&
+             v.giNoisy != nullptr && v.depthDifferences != nullptr && v.giFinal != nullptr && v.giScratch != nullptr &&
              v.historyColor[0] != nullptr && v.historyColor[1] != nullptr &&
              v.historyDepth[0] != nullptr && v.historyDepth[1] != nullptr &&
              v.emissive != nullptr && v.skyPartial != nullptr && v.sky[0] != nullptr &&
@@ -867,14 +877,14 @@ void on_compute(
     for (uint32_t i = 0; i < denoisePasses; ++i) {
         const bool even = (i % 2u) == 0u;
         denoiseGroups[i] = makeBindGroup(g_denoiseLayout,
-            {textureEntry(0, even ? views.giNoisy : views.giFinal),
+            {textureEntry(0, i == 0 ? views.giNoisy : (even ? views.giScratch : views.giFinal)),
                 textureEntry(1, views.depthDifferences),
-                textureEntry(2, even ? views.giFinal : views.giNoisy), uniformEntry(3)});
+                textureEntry(2, even ? views.giFinal : views.giScratch), uniformEntry(3)});
         denoiseOk = denoiseOk && denoiseGroups[i] != nullptr;
     }
     const WGPUTextureView denoisedView =
         denoisePasses == 0 ? views.giNoisy
-                           : ((denoisePasses % 2u) != 0u ? views.giFinal : views.giNoisy);
+                           : ((denoisePasses % 2u) != 0u ? views.giFinal : views.giScratch);
     WGPUBindGroup temporalGroup = nullptr;
     if (data.run_temporal != 0) {
         // binding 3 (raw_depth) reuses the full-res scene depth snapshot (data.depth), which the
@@ -1114,6 +1124,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
 
+    capture::begin();
     // Color AND depth: the color snapshot is the bounce light input (and the albedo proxy).
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = true;
@@ -1138,7 +1149,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
     g_missingNormalFrames = 0;
-    const bool halfRes = get_bool_option(g_cvarHalfRes, true);
+    const bool halfRes = get_bool_option(g_cvarHalfRes, true) &&
+        resolved.width % 2 == 0 && resolved.height % 2 == 0;
     const uint32_t divisor = halfRes ? 2 : 1;
     const uint32_t width = resolved.width / divisor;
     const uint32_t height = resolved.height / divisor;
@@ -1163,7 +1175,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     } else {
         std::memcpy(uniforms.reproject, camera.proj_from_view, sizeof(uniforms.reproject));
     }
-    // For rotating the Depth to Normal provider's world-space normal into view space.
+    // The environment probe is stored in world space.
     std::memcpy(
         uniforms.view_from_world, camera.view_from_world, sizeof(uniforms.view_from_world));
     uniforms.size[0] = static_cast<float>(width);
@@ -1248,7 +1260,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         svc_log->info(mod_ctx, msg);
     }
     const uint32_t debugMode =
-        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 6));
+        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 9));
     uniforms.debug_view = debugMode;
     // The noise advances per frame only while accumulating; pinned otherwise (the spatial
     // denoiser alone then sees a stable pattern, matching the single-frame fallback).
@@ -1308,11 +1320,15 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // Mirror of on_compute's ping-pong parity: where the last denoise pass wrote.
     const WGPUTextureView denoisedView = denoisePasses == 0
         ? g_targets.views->giNoisy
-        : ((denoisePasses % 2u) != 0u ? g_targets.views->giFinal : g_targets.views->giNoisy);
+        : ((denoisePasses % 2u) != 0u ? g_targets.views->giFinal : g_targets.views->giScratch);
     const uint32_t blendMode = static_cast<uint32_t>(
         std::clamp<int64_t>(get_int_option(g_cvarGiBlendMode, 0), 0, 1));
+    WGPUTextureView source = temporal ? g_targets.views->historyColor[writeIdx] : denoisedView;
+    if (debugMode == 7) source = g_targets.views->giNoisy;
+    if (debugMode == 8) source = denoisedView;
+    if (debugMode == 9 && temporal) source = g_targets.views->historyDepth[writeIdx];
     const CompositePayload drawPayload{
-        temporal ? g_targets.views->historyColor[writeIdx] : denoisedView,
+        source,
         g_targets.views->preprocessedDepthMips[0], resolved.depth, resolved.color,
         normal, g_targets.views->colorChainAll, g_targets.views->probe[skyWrite],
         uniformRange.offset, uniformRange.size, debugMode, blendMode};
@@ -1324,6 +1340,9 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     } else {
         svc_gfx->push_draw(mod_ctx, g_drawType, &drawPayload, sizeof(drawPayload));
     }
+
+    capture::after_composite(g_targets.giNoisy, g_targets.historyColor[writeIdx],
+        temporal && giEnabled && debugMode == 0 && !emissiveBounce, uniforms.frame_index & 3u);
 
     // Stage the emissive delta extract for FRAME_BEFORE_HUD: by then the translucent/effect
     // lists (fire, fairy glow) have drawn, and comparing that late frame against this opaque
@@ -1562,7 +1581,7 @@ ModResult build_controls_tab(
         "Accumulates light and occlusion across frames for a cleaner, more stable result. When "
         "off, the spatial denoiser alone filters each frame (noisier - GI needs this more than "
         "AO does).");
-    add_number(left, "Temporal Frames", g_cvarTemporalFrames,
+    add_number(left, "Temporal Blend (frames)", g_cvarTemporalFrames,
         "Effective accumulation length. Higher is smoother but responds slower to change; "
         "bounce light benefits from a longer tail than AO.",
         2, 16, 1, nullptr);
@@ -1608,8 +1627,11 @@ ModResult build_controls_tab(
         nullptr);
 
     svc_ui->pane_add_section(mod_ctx, left, "Debug");
+    add_toggle(left, "Scripted Capture", g_cvarCapture,
+        "Run the fixed camera sequence after a save loads. Set SSILVB_CAPTURE_DIR before launch.");
     static const char* kDebugOptions[] = {
-        "Off", "Bounce Light", "AO", "Albedo Proxy", "Light Input", "Normals", "Environment"};
+        "Off", "Bounce Light", "AO", "Albedo Proxy", "Light Input", "Normals", "Environment",
+        "Raw GI", "Denoised GI", "History rejection"};
     add_select(left, "Debug View", g_cvarDebugView,
         "Bounce Light: the added indirect light over black.<br/>AO: the shaped occlusion term "
         "as grayscale.<br/>Albedo Proxy: the receiver tint derived from the scene (see Chroma "
@@ -1620,7 +1642,7 @@ ModResult build_controls_tab(
         "light is picking up the colors you expect (turn to face a torch and watch it warm).<br/>"
         "Debug views draw over the finished frame (after fog and bloom), so other effects never "
         "obscure them.",
-        kDebugOptions, 7);
+        kDebugOptions, 10);
     return MOD_OK;
 }
 
@@ -1722,6 +1744,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         ConfigVarHandle* handle;
     } boolOptions[] = {
         {"effectEnabled", true, &g_cvarEnabled},
+        {"captureMode", std::getenv("SSILVB_CAPTURE_DIR") != nullptr, &g_cvarCapture},
         {"giEnabled", true, &g_cvarGiEnabled},
         {"bounceWhite", false, &g_cvarBounceWhite},
         {"emissiveBounce", false, &g_cvarEmissiveBounce},
@@ -1773,7 +1796,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"temporalClamp", 250, &g_cvarTemporalClamp},
         {"motionResponse", 10, &g_cvarMotionResponse},
         {"contentThresh", 100, &g_cvarContentThresh},
-        {"disoccTol", 0, &g_cvarDisoccTol},
+        {"disoccTol", 1, &g_cvarDisoccTol},
         {"denoisePasses", 1, &g_cvarDenoisePasses},
         {"denoiseStrength", 60, &g_cvarDenoiseStrength},
         {"fadeStart", 15000, &g_cvarFadeStart},
@@ -1852,6 +1875,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     panelDesc.build = build_panel;
     svc_ui->register_mods_panel(mod_ctx, &panelDesc);
 
+    if (capture::initialize(g_deviceInfo, g_cvarCapture) != MOD_OK)
+        return mods::set_error(error, MOD_ERROR, "failed to register capture callbacks");
     svc_log->info(mod_ctx, "ssilvb ready");
     return MOD_OK;
 }
@@ -1865,6 +1890,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    capture::shutdown();
     svc_resource->free(mod_ctx, &g_preprocessSource);
     svc_resource->free(mod_ctx, &g_colorSource);
     svc_resource->free(mod_ctx, &g_ssilvbSource);

@@ -21,7 +21,7 @@ struct Uniforms {
     projection: mat4x4f,
     inverse_projection: mat4x4f,
     reproject: mat4x4f,
-    view_from_world: mat4x4f,  // rotates the Depth to Normal provider's world normal into view
+    view_from_world: mat4x4f,  // world-to-view rotation for the environment probe
     size: vec2f,        // chain size in pixels (may be half the render size)
     inv_size: vec2f,
     depth_scale: vec2f, // input snapshot pixels per chain pixel (1 or 2)
@@ -144,41 +144,36 @@ fn upscale_gi(uv: vec2f, reference_depth: f32) -> vec4f {
         weight_sum += w;
     }
     if weight_sum < 1.0e-4 {
-        return load_gi(clamp(vec2<i32>(round(coordinates)), vec2<i32>(0i), maxc));
+        return vec4f(0.0, 0.0, 0.0, 1.0);
     }
     return sum / weight_sum;
 }
 
-// Manual bilinear history fetches at full res (rgba16float/r32float are unfilterable without
-// optional features).
-fn sample_history_color(uv: vec2f) -> vec4f {
-    let fs = full_size();
-    let coordinates = uv * fs - 0.5;
-    let base = floor(coordinates);
-    let fraction = coordinates - base;
-    let maxc = vec2<i32>(fs) - 1i;
-    let p00 = clamp(vec2<i32>(base), vec2<i32>(0i), maxc);
-    let p11 = clamp(vec2<i32>(base) + 1i, vec2<i32>(0i), maxc);
-    let v00 = textureLoad(history_color_in, vec2<i32>(p00.x, p00.y), 0i);
-    let v10 = textureLoad(history_color_in, vec2<i32>(p11.x, p00.y), 0i);
-    let v01 = textureLoad(history_color_in, vec2<i32>(p00.x, p11.y), 0i);
-    let v11 = textureLoad(history_color_in, vec2<i32>(p11.x, p11.y), 0i);
-    return mix(mix(v00, v10, fraction.x), mix(v01, v11, fraction.x), fraction.y);
+struct HistorySample {
+    color: vec4f,
+    coverage: f32,
 }
 
-fn sample_history_depth(uv: vec2f) -> f32 {
-    let fs = full_size();
-    let coordinates = uv * fs - 0.5;
-    let base = floor(coordinates);
-    let fraction = coordinates - base;
-    let maxc = vec2<i32>(fs) - 1i;
-    let p00 = clamp(vec2<i32>(base), vec2<i32>(0i), maxc);
-    let p11 = clamp(vec2<i32>(base) + 1i, vec2<i32>(0i), maxc);
-    let v00 = textureLoad(history_depth_in, vec2<i32>(p00.x, p00.y), 0i).r;
-    let v10 = textureLoad(history_depth_in, vec2<i32>(p11.x, p00.y), 0i).r;
-    let v01 = textureLoad(history_depth_in, vec2<i32>(p00.x, p11.y), 0i).r;
-    let v11 = textureLoad(history_depth_in, vec2<i32>(p11.x, p11.y), 0i).r;
-    return mix(mix(v00, v10, fraction.x), mix(v01, v11, fraction.x), fraction.y);
+// A bilinear footprint can straddle a foreground blade and the surface behind it.
+// Validate each depth before its colour enters the sum. The sign records rejection for diagnostics.
+fn sample_history(uv: vec2f, expected_z: f32) -> HistorySample {
+    let size = vec2i(textureDimensions(history_depth_in));
+    let coord = uv * vec2f(size) - 0.5;
+    let base = vec2i(floor(coord));
+    let f = fract(coord);
+    let tol = max(0.05, expected_z * max(uniforms.disocc_tol, 0.005));
+    var sum = vec4f(0.0);
+    var coverage = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let offset = vec2i(i & 1, i >> 1);
+        let pixel = clamp(base + offset, vec2i(0), size - 1);
+        let z = abs(textureLoad(history_depth_in, pixel, 0).r);
+        let w = select(1.0 - f, f, offset != vec2i(0));
+        let weight = w.x * w.y * (1.0 - smoothstep(tol, 2.0 * tol, abs(z - expected_z)));
+        sum += weight * textureLoad(history_color_in, pixel, 0);
+        coverage += weight;
+    }
+    return HistorySample(sum / max(coverage, 1e-6), coverage);
 }
 
 @compute
@@ -195,11 +190,11 @@ fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if rd <= 0.0 {
         // Sky: no bounce, no occlusion, far depth.
         textureStore(history_color_out, p, vec4f(0.0, 0.0, 0.0, 1.0));
-        textureStore(history_depth_out, p, vec4f(1.0, 0.0, 0.0, 0.0));
+        textureStore(history_depth_out, p, vec4f(0.0, 0.0, 0.0, 0.0));
         return;
     }
     let view_pos = reconstruct_view_space_position(rd, uv);
-    let depth_norm = clamp(max(-view_pos.z, 0.0) * uniforms.inv_far, 0.0, 1.0);
+    var rejected = true;
 
     let taau = uniforms.depth_scale.x >= 1.5;
     let hc = select(p, p / vec2<i32>(2i), taau); // half-res texel this pixel maps to
@@ -238,15 +233,10 @@ fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let prev_uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             if prev_uv.x >= 0.0 && prev_uv.y >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y <= 1.0 {
                 let motion_px = length((prev_uv - uv) * fs);
-                let hist = sample_history_color(prev_uv);
-                let hist_depth = sample_history_depth(prev_uv);
-
-                // Depth disocclusion: clip w is the current point's view depth in the PREVIOUS
-                // frame, in the same normalization the history stored its own depth.
-                let expected_prev_d = clamp(clip_prev.w * uniforms.inv_far, 0.0, 1.0);
-                let depth_tol = max(expected_prev_d * uniforms.disocc_tol, 0.002);
-                let depth_reject =
-                    smoothstep(depth_tol, depth_tol * 4.0, abs(expected_prev_d - hist_depth));
+                let history = sample_history(prev_uv, clip_prev.w);
+                let hist = history.color;
+                let depth_reject = 1.0 - history.coverage;
+                rejected = history.coverage < 0.5;
 
                 // Covered pixels accumulate the fresh sample (clamp + content-reject guard against
                 // ghosting); uncovered pixels keep history unless camera motion / disocclusion
@@ -271,5 +261,5 @@ fn temporal_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let stored = clamp(out_value, vec4f(0.0), vec4f(4.0, 4.0, 4.0, 1.0));
     textureStore(history_color_out, p, stored);
-    textureStore(history_depth_out, p, vec4f(depth_norm, 0.0, 0.0, 0.0));
+    textureStore(history_depth_out, p, vec4f(select(-view_pos.z, view_pos.z, rejected), 0.0, 0.0, 0.0));
 }

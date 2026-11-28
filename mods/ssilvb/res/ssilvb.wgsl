@@ -26,7 +26,7 @@ struct Uniforms {
     projection: mat4x4f,
     inverse_projection: mat4x4f,
     reproject: mat4x4f,
-    view_from_world: mat4x4f,  // rotates the Depth to Normal provider's world normal into view
+    view_from_world: mat4x4f,  // world-to-view rotation for the environment probe
     size: vec2f,        // chain size in pixels (may be half the render size)
     inv_size: vec2f,
     depth_scale: vec2f, // input snapshot pixels per chain pixel (1 or 2)
@@ -77,7 +77,7 @@ struct Uniforms {
 @group(0) @binding(2) var gi_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var depth_differences: texture_storage_2d<r32uint, write>;
 @group(0) @binding(4) var<uniform> uniforms: Uniforms;
-// Depth to Normal provider output (world-space normal + raw depth), full render resolution.
+// Authored view-space normals in RGB, validity in alpha, full render resolution.
 // Hard dependency: receiver normal AND per-march-sample emitter normals both come from it.
 @group(0) @binding(5) var scene_normal: texture_2d<f32>;
 // Linear scene radiance MIP chain (preprocess_color.wgsl), chain resolution.
@@ -171,8 +171,7 @@ fn chain_uv(coord: vec2<i32>) -> vec2<f32> {
     return (vec2<f32>(coord) + 0.5) * uniforms.inv_size;
 }
 
-// World-space normal from the Depth to Normal provider (full render resolution), rotated into
-// view space. Used for the receiver AND for every march sample's emitter cosine.
+// Decode the view-space authored normal. Used for the receiver AND for every march sample's emitter cosine.
 fn load_view_normal(uv: vec2<f32>) -> vec3<f32> {
     let n_dims = vec2<f32>(textureDimensions(scene_normal));
     let texel = clamp(vec2<i32>(uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - vec2<i32>(1i));
@@ -235,7 +234,7 @@ fn load_sample_position(uv: vec2<f32>, sample_mip_level: f32) -> vec4<f32> {
 // so a silhouette does not smear the plane.
 //
 // This is deliberately the FACETED normal, and it is NOT what shades the AO - `normal` (the
-// provider's, authored where available) still centres the visibility mask and carries the cosine
+// game's authored normal) still centres the visibility mask and carries the cosine
 // lobe. Its only job is to answer "which directions lie below the surface that actually occludes",
 // which is a property of the GEOMETRY and not of the artist's smoothed vertex normal. See the
 // rejection at the march call sites.
@@ -318,10 +317,7 @@ fn ssilvb(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     var pixel_position = reconstruct_view_space_position(raw_depth, uv);
-    // Receiver normal from the Depth to Normal provider (hard dependency - the host skips the
-    // frame entirely when the provider has no scene yet), rotated world -> view. In half-res
-    // mode the (jittered) full-res position walks full-res normal detail, which temporal
-    // accumulation integrates - same trick as VBAO's provider path.
+    // Sample the authored normal at the same jittered full-resolution pixel as depth.
     let pixel_normal = load_view_normal(uv);
     if dot(pixel_normal, pixel_normal) < 0.5 {
         textureStore(gi_output, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 1.0));
@@ -338,7 +334,7 @@ fn ssilvb(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let geo_n = geometric_normal_view(uv, pixel_position, pixel_normal);
     pixel_position *= 1.0 - uniforms.depth_bias; // bias toward the camera suppresses self-occlusion
     let view_vec = normalize(-pixel_position);
-    // NO camera-facing flip - the provider's normal arrives correctly oriented and must be taken
+    // NO camera-facing flip - the authored normal arrives correctly oriented and must be taken
     // as given. Where it is the game's AUTHORED normal it carries the sign the game gave it (the
     // renderer writes normals per draw, so a reverse pass over two-sided geometry supplies them
     // for the side it actually draws); where it fell back to the depth reconstruction, that path

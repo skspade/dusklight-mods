@@ -20,13 +20,13 @@
 //
 // Debug views (drawn with the no-blend pipeline at FRAME_BEFORE_HUD so fog/bloom cannot repaint
 // them): 1 = bounce light only, 2 = AO only, 3 = albedo proxy, 4 = light input MIP (what the
-// bounce actually sees), 5 = provider world normals, 6 = environment probe along the normal.
+// bounce actually sees), 5 = authored view normals, 6 = environment probe along the normal.
 
 struct Uniforms {
     projection: mat4x4f,
     inverse_projection: mat4x4f,
     reproject: mat4x4f,
-    view_from_world: mat4x4f,  // rotates the Depth to Normal provider's world normal into view
+    view_from_world: mat4x4f,  // world-to-view rotation for the environment probe
     size: vec2f,        // chain size in pixels (may be half the render size)
     inv_size: vec2f,
     depth_scale: vec2f, // input snapshot pixels per chain pixel (1 or 2)
@@ -77,7 +77,7 @@ struct Uniforms {
 @group(0) @binding(2) var scene_depth_raw: texture_2d<f32>;    // full-res raw snapshot
 @group(0) @binding(3) var<uniform> uniforms: Uniforms;
 @group(0) @binding(4) var scene_color: texture_2d<f32>;        // full-res snapshot (albedo proxy)
-@group(0) @binding(5) var scene_normal: texture_2d<f32>;         // provider normals (debug view)
+@group(0) @binding(5) var scene_normal: texture_2d<f32>;         // authored scene normals (debug view)
 @group(0) @binding(6) var color_chain: texture_2d<f32>;        // linear light MIPs (debug view)
 @group(0) @binding(7) var env_probe: texture_2d<f32>;          // ambient cube (debug view)
 
@@ -214,6 +214,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     let full_size = vec2f(textureDimensions(scene_depth_raw));
     let reference_depth = load_raw_depth(vec2<i32>(in.uv * full_size));
 
+    if uniforms.debug_view >= 7u {
+        let size = vec2i(textureDimensions(gi_source));
+        let p = clamp(vec2i(in.uv * vec2f(size)), vec2i(0), size - 1);
+        let value = textureLoad(gi_source, p, 0);
+        if uniforms.debug_view == 9u {
+            let reject = (uniforms.flags & 1u) == 0u || value.r < 0.0;
+            return vec4f(vec3f(select(0.0, 1.0, reject)), 1.0);
+        }
+        return vec4f(pow(max(value.rgb, vec3f(0.0)), vec3f(1.0/2.2)), 1.0);
+    }
     if uniforms.debug_view == 3u {
         // The receiver albedo proxy, re-encoded for display.
         return vec4f(pow(albedo_proxy(in.uv), vec3f(1.0 / 2.2)), 1.0);
@@ -226,7 +236,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         return vec4f(pow(max(light, vec3f(0.0)), vec3f(1.0 / 2.2)), 1.0);
     }
     if uniforms.debug_view == 5u {
-        // Provider world-space normals, [-1,1] -> RGB.
+        // The snapshot already encodes view-space normals as RGB.
         let n_dims = vec2f(textureDimensions(scene_normal));
         let texel = clamp(vec2<i32>(in.uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - 1i);
         let packed = textureLoad(scene_normal, texel, 0i);

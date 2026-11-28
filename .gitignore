@@ -6,3 +6,5 @@ dusklight/
 .idea/
 .vscode/
 .DS_Store
+/build-*.log
+__pycache__/
