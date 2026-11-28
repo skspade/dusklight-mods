@@ -77,7 +77,7 @@ struct Uniforms {
 @group(0) @binding(2) var scene_depth_raw: texture_2d<f32>;    // full-res raw snapshot
 @group(0) @binding(3) var<uniform> uniforms: Uniforms;
 @group(0) @binding(4) var scene_color: texture_2d<f32>;        // full-res snapshot (albedo proxy)
-@group(0) @binding(5) var d2n_normal: texture_2d<f32>;         // provider normals (debug view)
+@group(0) @binding(5) var scene_normal: texture_2d<f32>;         // provider normals (debug view)
 @group(0) @binding(6) var color_chain: texture_2d<f32>;        // linear light MIPs (debug view)
 @group(0) @binding(7) var env_probe: texture_2d<f32>;          // ambient cube (debug view)
 
@@ -227,21 +227,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     }
     if uniforms.debug_view == 5u {
         // Provider world-space normals, [-1,1] -> RGB.
-        let n_dims = vec2f(textureDimensions(d2n_normal));
+        let n_dims = vec2f(textureDimensions(scene_normal));
         let texel = clamp(vec2<i32>(in.uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - 1i);
-        let world_n = textureLoad(d2n_normal, texel, 0i).xyz;
-        return vec4f(world_n * 0.5 + 0.5, 1.0);
+        let packed = textureLoad(scene_normal, texel, 0i);
+        return vec4f(packed.xyz * packed.a, 1.0);
     }
     if uniforms.debug_view == 6u {
         // The environment probe evaluated straight down each surface's own normal, ignoring
         // occlusion: "what ambient does this direction see?" A wall facing a torch should read
         // warm, the ceiling above it dark, an open floor sky-colored. Reads flat and blotchy by
         // design - it is a six-value cube, not an image.
-        let n_dims = vec2f(textureDimensions(d2n_normal));
+        let n_dims = vec2f(textureDimensions(scene_normal));
         let texel = clamp(vec2<i32>(in.uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - 1i);
-        let n = normalize(textureLoad(d2n_normal, texel, 0i).xyz);
-        let bp = max(n, vec3f(0.0));
-        let bn = max(-n, vec3f(0.0));
+        let packed = textureLoad(scene_normal, texel, 0i);
+        if packed.a < 0.5 { return vec4f(0.0, 0.0, 0.0, 1.0); }
+        let n = transpose(uniforms.view_from_world) * vec4f(normalize(packed.xyz * 2.0 - 1.0), 0.0);
+        let bp = max(n.xyz, vec3f(0.0));
+        let bn = max(-n.xyz, vec3f(0.0));
         let wp = bp * bp;
         let wn = bn * bn;
         var amb = vec3f(0.0);

@@ -33,7 +33,6 @@
 // Design + rationale: docs/unreleased/ssilvb_plan.md (read §0 first).
 
 #include "mods/service.hpp"
-#include "depth_to_normal_service.h"
 #include "mods/svc/camera.h"
 #include "mods/svc/config.h"
 #include "mods/svc/gfx.h"
@@ -62,10 +61,6 @@ IMPORT_SERVICE(ResourceService, svc_resource);
 IMPORT_SERVICE(UiService, svc_ui);
 IMPORT_SERVICE(GfxService, svc_gfx);
 IMPORT_SERVICE(CameraService, svc_camera);
-// HARD dependency (unlike VBAO's optional import): the GI accumulate needs a surface normal at
-// every marched sample; reconstructing those per sample would quintuple the depth fetches.
-IMPORT_SERVICE(DepthToNormalService, svc_n2d);
-
 namespace {
 
 ConfigVarHandle g_cvarEnabled = 0;
@@ -227,7 +222,8 @@ bool g_prevCameraValid = false;
 float g_prevProjFromWorld[16] = {};
 
 bool g_warnedNoSnapshots = false;
-bool g_loggedNoProvider = false;
+uint32_t g_missingNormalFrames = 0;
+uint64_t g_compositeLayoutKey = 0;
 bool g_loggedChain = false;
 float g_loggedFarPlane = 1.0f;  // last far plane reported to the log (world-unit calibration)
 std::atomic g_chainExecuted{false};
@@ -287,7 +283,7 @@ static_assert(sizeof(SsilvbUniforms) % 16 == 0);
 struct ComputePayload {
     WGPUTextureView depth;       // frame-pooled scene depth snapshot
     WGPUTextureView sceneColor;  // frame-pooled scene color snapshot (light input)
-    WGPUTextureView d2nNormal;   // Depth to Normal provider output (frame-valid)
+    WGPUTextureView sceneNormal;   // Depth to Normal provider output (frame-valid)
     const TargetViews* views;    // mod-owned view table; retire keeps it alive across frames
     uint32_t uniform_offset;
     uint32_t uniform_size;
@@ -310,7 +306,7 @@ struct CompositePayload {
     WGPUTextureView preprocessedDepth;  // chain MIP0 (depth-aware upscale weights)
     WGPUTextureView sceneDepth;         // raw snapshot
     WGPUTextureView sceneColor;         // raw snapshot (receiver albedo proxy + debug view)
-    WGPUTextureView d2nNormal;          // provider normals (debug view)
+    WGPUTextureView sceneNormal;          // provider normals (debug view)
     WGPUTextureView colorChain;         // linear light MIPs (debug view)
     WGPUTextureView envProbe;           // environment ambient cube (debug view)
     uint32_t uniform_offset;
@@ -441,7 +437,7 @@ enum class CompositeMode { Screen, Add, Debug };
 //   Screen: out = src.rgb * (1 - dst) + dst * src.a  (GI screened — never clips on LDR)
 //   Debug:  no blend (replace), for the debug views.
 bool build_composite_pipeline(
-    CompositeMode mode, WGPURenderPipeline& outPipeline, WGPUBindGroupLayout& outLayout) {
+    const GfxDrawContext& ctx, CompositeMode mode, WGPURenderPipeline& outPipeline, WGPUBindGroupLayout& outLayout) {
     WGPUShaderModule module = create_shader_module("SSILVB composite", g_compositeSource);
     if (module == nullptr) {
         return false;
@@ -469,7 +465,7 @@ bool build_composite_pipeline(
     // whenever the pass gains an attachment. The extra target comes back write-masked off, so this
     // composite leaves the game's authored normals untouched.
     gfx_compat::ScenePassLayout layout;
-    if (!gfx_compat::scene_pass_layout(mod_ctx, svc_gfx, g_deviceInfo, layout)) {
+    if (!gfx_compat::scene_pass_layout_for_draw(ctx, g_deviceInfo, layout)) {
         wgpuShaderModuleRelease(module);
         return false;
     }
@@ -505,6 +501,33 @@ bool build_composite_pipeline(
     }
     outLayout = wgpuRenderPipelineGetBindGroupLayout(outPipeline, 0);
     return outLayout != nullptr;
+}
+
+void release_composites() {
+    for (auto* pipeline : {&g_compositeScreenPipeline, &g_compositeAddPipeline, &g_compositeDebugPipeline}) {
+        if (*pipeline) wgpuRenderPipelineRelease(std::exchange(*pipeline, nullptr));
+    }
+    for (auto* layout : {&g_compositeScreenLayout, &g_compositeAddLayout, &g_compositeDebugLayout}) {
+        if (*layout) wgpuBindGroupLayoutRelease(std::exchange(*layout, nullptr));
+    }
+}
+
+bool ensure_composites(const GfxDrawContext& ctx) {
+    const auto key = gfx_compat::scene_pass_layout_key(ctx);
+    if (g_compositeDebugLayout && key == g_compositeLayoutKey) return true;
+    release_composites();
+    if (!build_composite_pipeline(
+            ctx, CompositeMode::Screen, g_compositeScreenPipeline, g_compositeScreenLayout) ||
+        !build_composite_pipeline(
+            ctx, CompositeMode::Add, g_compositeAddPipeline, g_compositeAddLayout) ||
+        !build_composite_pipeline(
+            ctx, CompositeMode::Debug, g_compositeDebugPipeline, g_compositeDebugLayout))
+    {
+        release_composites();
+        return false;
+    }
+    g_compositeLayoutKey = key;
+    return true;
 }
 
 // Hilbert curve index LUT for the R2 noise sequence, generated once at init.
@@ -833,7 +856,7 @@ void on_compute(
         g_ssilvbLayout, {textureEntry(0, views.preprocessedDepthAll),
                             textureEntry(1, g_hilbertLutView), textureEntry(2, views.giNoisy),
                             textureEntry(3, views.depthDifferences), uniformEntry(4),
-                            textureEntry(5, data.d2nNormal), textureEntry(6, views.colorChainAll),
+                            textureEntry(5, data.sceneNormal), textureEntry(6, views.colorChainAll),
                             textureEntry(7, views.sky[skyWrite]),
                             textureEntry(8, views.probe[skyWrite])});
     // Denoise ping-pongs giNoisy <-> giFinal; the last-written buffer feeds temporal/composite
@@ -1012,7 +1035,7 @@ void on_emissive_compute(
 // Render worker thread: composite GI + AO over the scene (or show a debug view).
 void on_draw(
     ModContext*, const GfxDrawContext* ctx, const void* payload, size_t payloadSize, void*) {
-    if (payloadSize != sizeof(CompositePayload)) {
+    if (payloadSize != sizeof(CompositePayload) || !ensure_composites(*ctx)) {
         return;
     }
     CompositePayload data;
@@ -1030,7 +1053,7 @@ void on_draw(
         layout = g_compositeScreenLayout;
     }
     if (data.giSource == nullptr || data.preprocessedDepth == nullptr ||
-        data.sceneDepth == nullptr || data.sceneColor == nullptr || data.d2nNormal == nullptr ||
+        data.sceneDepth == nullptr || data.sceneColor == nullptr || data.sceneNormal == nullptr ||
         data.colorChain == nullptr || data.envProbe == nullptr || pipeline == nullptr)
     {
         return;
@@ -1052,7 +1075,7 @@ void on_draw(
     entries[4].binding = 4;
     entries[4].textureView = data.sceneColor;
     entries[5].binding = 5;
-    entries[5].textureView = data.d2nNormal;
+    entries[5].textureView = data.sceneNormal;
     entries[6].binding = 6;
     entries[6].textureView = data.colorChain;
     entries[7].binding = 7;
@@ -1095,6 +1118,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = true;
     resolveDesc.depth = true;
+    gfx_compat::request_normal(resolveDesc, true);
     GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
     if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
         resolved.depth == nullptr || resolved.color == nullptr)
@@ -1106,17 +1130,14 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
 
-    // Hard requirement: the provider's world-space normal buffer (receiver + emitter normals).
-    // MOD_UNAVAILABLE just means no populated scene yet (loading, menus) - skip the frame.
-    DepthToNormalFrame n2dFrame = DEPTH_TO_NORMAL_FRAME_INIT;
-    if (svc_n2d->get_frame(mod_ctx, &n2dFrame) != MOD_OK || n2dFrame.normal == nullptr) {
-        if (!g_loggedNoProvider) {
-            g_loggedNoProvider = true;
-            svc_log->info(mod_ctx, "waiting for the Depth to Normal provider's first frame");
-        }
+    const auto normal = gfx_compat::resolved_normal(resolved);
+    if (!normal) {
+        if (++g_missingNormalFrames == 4) svc_log->warn(mod_ctx, "Scene normals unavailable; GI paused");
+        g_historyValid = false;
+        g_prevCameraValid = false;
         return;
     }
-
+    g_missingNormalFrames = 0;
     const bool halfRes = get_bool_option(g_cvarHalfRes, true);
     const uint32_t divisor = halfRes ? 2 : 1;
     const uint32_t width = resolved.width / divisor;
@@ -1233,11 +1254,11 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // denoiser alone then sees a stable pattern, matching the single-frame fallback).
     uniforms.frame_index = temporal ? g_frameIndex : 0u;
     const bool giEnabled = get_bool_option(g_cvarGiEnabled, true);
-    const bool aoApply = get_bool_option(g_cvarAoApply, true);
+    const bool aoApply = get_bool_option(g_cvarAoApply, false);
     const bool bounceWhite = get_bool_option(g_cvarBounceWhite, false);
     // Emissive capture only matters while the bounce runs, and only once a previous camera
     // exists (the reprojection of the delta needs it).
-    const bool emissiveBounce = giEnabled && get_bool_option(g_cvarEmissiveBounce, true);
+    const bool emissiveBounce = giEnabled && get_bool_option(g_cvarEmissiveBounce, false);
     // The environment probe supersedes the sky-only ambient: when it is on, skyLight only
     // controls whether the measured sky fills the probe's up axis. When it is off, the older
     // sky-only path runs unchanged, so turning the probe off restores the previous look exactly.
@@ -1259,7 +1280,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     ComputePayload computePayload{};
     computePayload.depth = resolved.depth;
     computePayload.sceneColor = resolved.color;
-    computePayload.d2nNormal = n2dFrame.normal;
+    computePayload.sceneNormal = normal;
     computePayload.views = g_targets.views;
     const uint32_t denoisePasses =
         static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDenoisePasses, 2), 0, 3));
@@ -1293,7 +1314,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     const CompositePayload drawPayload{
         temporal ? g_targets.views->historyColor[writeIdx] : denoisedView,
         g_targets.views->preprocessedDepthMips[0], resolved.depth, resolved.color,
-        n2dFrame.normal, g_targets.views->colorChainAll, g_targets.views->probe[skyWrite],
+        normal, g_targets.views->colorChainAll, g_targets.views->probe[skyWrite],
         uniformRange.offset, uniformRange.size, debugMode, blendMode};
     if (debugMode != 0) {
         // Debug views draw at FRAME_BEFORE_HUD so deferred fog, translucency, and bloom
@@ -1593,7 +1614,7 @@ ModResult build_controls_tab(
         "Bounce Light: the added indirect light over black.<br/>AO: the shaped occlusion term "
         "as grayscale.<br/>Albedo Proxy: the receiver tint derived from the scene (see Chroma "
         "Lift).<br/>Light Input: the prefiltered scene radiance the bounce actually samples."
-        "<br/>Normals: the Depth to Normal provider's world-space normals.<br/>Environment: the "
+        "<br/>Normals: the game's authored view-space normals.<br/>Environment: the "
         "ambient each surface's own normal sees, occlusion ignored - flat and blotchy by design, "
         "it is a six-direction estimate rather than an image. Use it to check the environment "
         "light is picking up the colors you expect (turn to face a torch and watch it warm).<br/>"
@@ -1703,10 +1724,10 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"effectEnabled", true, &g_cvarEnabled},
         {"giEnabled", true, &g_cvarGiEnabled},
         {"bounceWhite", false, &g_cvarBounceWhite},
-        {"emissiveBounce", true, &g_cvarEmissiveBounce},
+        {"emissiveBounce", false, &g_cvarEmissiveBounce},
         {"skyLight", true, &g_cvarSkyLight},
         {"envProbe", true, &g_cvarEnvProbe},
-        {"aoApply", true, &g_cvarAoApply},
+        {"aoApply", false, &g_cvarAoApply},
         {"temporal", true, &g_cvarTemporal},
         {"distanceFade", false, &g_cvarDistanceFade},
         {"halfRes", true, &g_cvarHalfRes},
@@ -1792,15 +1813,6 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     {
         return mods::set_error(error, MOD_ERROR, "failed to create SSILVB compute pipelines");
     }
-    if (!build_composite_pipeline(
-            CompositeMode::Screen, g_compositeScreenPipeline, g_compositeScreenLayout) ||
-        !build_composite_pipeline(
-            CompositeMode::Add, g_compositeAddPipeline, g_compositeAddLayout) ||
-        !build_composite_pipeline(
-            CompositeMode::Debug, g_compositeDebugPipeline, g_compositeDebugLayout))
-    {
-        return mods::set_error(error, MOD_ERROR, "failed to create SSILVB composite pipeline");
-    }
     if (!build_hilbert_lut()) {
         return mods::set_error(error, MOD_ERROR, "failed to create SSILVB noise LUT");
     }
@@ -1878,12 +1890,6 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
             layout = nullptr;
         }
     };
-    const auto releaseRenderPipeline = [](WGPURenderPipeline& pipeline) {
-        if (pipeline != nullptr) {
-            wgpuRenderPipelineRelease(pipeline);
-            pipeline = nullptr;
-        }
-    };
     releasePipeline(g_preprocessPipeline);
     releasePipeline(g_mip4Pipeline);
     releasePipeline(g_colorMip0Pipeline);
@@ -1904,12 +1910,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     releaseLayout(g_ssilvbLayout);
     releaseLayout(g_denoiseLayout);
     releaseLayout(g_temporalLayout);
-    releaseRenderPipeline(g_compositeScreenPipeline);
-    releaseRenderPipeline(g_compositeAddPipeline);
-    releaseRenderPipeline(g_compositeDebugPipeline);
-    releaseLayout(g_compositeScreenLayout);
-    releaseLayout(g_compositeAddLayout);
-    releaseLayout(g_compositeDebugLayout);
+    release_composites();
     if (g_hilbertLutView != nullptr) {
         wgpuTextureViewRelease(g_hilbertLutView);
         g_hilbertLutView = nullptr;

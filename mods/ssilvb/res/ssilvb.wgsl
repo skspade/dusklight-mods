@@ -79,7 +79,7 @@ struct Uniforms {
 @group(0) @binding(4) var<uniform> uniforms: Uniforms;
 // Depth to Normal provider output (world-space normal + raw depth), full render resolution.
 // Hard dependency: receiver normal AND per-march-sample emitter normals both come from it.
-@group(0) @binding(5) var d2n_normal: texture_2d<f32>;
+@group(0) @binding(5) var scene_normal: texture_2d<f32>;
 // Linear scene radiance MIP chain (preprocess_color.wgsl), chain resolution.
 @group(0) @binding(6) var color_chain: texture_2d<f32>;
 // Smoothed 1x1 sky estimate (preprocess_color.wgsl reduce_sky): rgb = linear sky radiance
@@ -174,11 +174,11 @@ fn chain_uv(coord: vec2<i32>) -> vec2<f32> {
 // World-space normal from the Depth to Normal provider (full render resolution), rotated into
 // view space. Used for the receiver AND for every march sample's emitter cosine.
 fn load_view_normal(uv: vec2<f32>) -> vec3<f32> {
-    let n_dims = vec2<f32>(textureDimensions(d2n_normal));
+    let n_dims = vec2<f32>(textureDimensions(scene_normal));
     let texel = clamp(vec2<i32>(uv * n_dims), vec2<i32>(0i), vec2<i32>(n_dims) - vec2<i32>(1i));
-    let world_n = textureLoad(d2n_normal, texel, 0i).xyz;
-    let r = uniforms.view_from_world;
-    return normalize(r[0].xyz * world_n.x + r[1].xyz * world_n.y + r[2].xyz * world_n.z);
+    let sample = textureLoad(scene_normal, texel, 0i);
+    if sample.a < 0.5 { return vec3f(0.0); }
+    return normalize(sample.xyz * 2.0 - 1.0);
 }
 
 // The angular sectors [h.x, h.y) (normalized to [0,1] across the slice) as a 32-bit field.
@@ -323,6 +323,10 @@ fn ssilvb(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // mode the (jittered) full-res position walks full-res normal detail, which temporal
     // accumulation integrates - same trick as VBAO's provider path.
     let pixel_normal = load_view_normal(uv);
+    if dot(pixel_normal, pixel_normal) < 0.5 {
+        textureStore(gi_output, pixel_coordinates, vec4f(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
     // Plane of the geometry that actually occludes. Built from the UNBIASED centre, and the order
     // here is load-bearing: geometric_normal_view's four taps are unbiased fresh loads, so passing
     // a centre already scaled by (1 - depth_bias) leaves every delta carrying a spurious

@@ -24,6 +24,7 @@ env:
 
 jobs:
   build:
+    if: github.ref_name != 'ssilvb-stability'
     name: Build ${{matrix.platform}}
     runs-on: ${{matrix.runner}}
     strategy:
@@ -55,7 +56,7 @@ jobs:
       - name: Read pinned Dusklight version
         id: dusklight
         shell: bash
-        run: echo "version=$(sed -n 's/.*set(DUSKLIGHT_VERSION \"\([^\"]*\)\").*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(sed -n 's/.*set(DUSKLIGHT_VERSION \"\([^\"]*\)\").*/\1/p' CMakeLists.txt | tail -1)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Dusklight sources
         uses: actions/cache@v6

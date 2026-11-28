@@ -32,6 +32,10 @@ project(dusklight_mods CXX)
 # and enables it for the next frame), and the scene pass gains a normal attachment when it does, so
 # scene-pass pipelines are built lazily and rebuilt on GfxDrawContext::layout.key
 # (common/gfx_scene_pass.h). See docs/normal_buffer_portability.md.
+option(SSILVB_ONLY "Build the v2.0.3 SSILVB mod independently of the released mods" OFF)
+if (SSILVB_ONLY AND NOT DUSKLIGHT_VERSION)
+    set(DUSKLIGHT_VERSION "v2.0.3" CACHE STRING "Dusklight SDK tag")
+endif ()
 if (NOT DUSKLIGHT_VERSION)
     set(DUSKLIGHT_VERSION "v2.0.0")
 endif ()
@@ -45,6 +49,11 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchDusklight.cmake")
 
 add_subdirectory("${DUSKLIGHT_DIR}/sdk" dusklight-sdk EXCLUDE_FROM_ALL)
 
+if (SSILVB_ONLY)
+    add_subdirectory(mods/ssilvb)
+    return()
+endif ()
+
 # Which mods build. CI packages whatever lands in build/mods, so this list is the release set.
 # No mod in it imports another, so order does not matter.
 add_subdirectory(mods/vbao)
@@ -55,7 +64,7 @@ add_subdirectory(mods/deferred_fog)
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
 
 # Unreleased mods, kept out of the build until ported to this platform (docs/unreleased/README.md):
-#   ssilvb, realtime_sun_shadows  still use the retired depth_to_normal service (their include path
+#   realtime_sun_shadows  still use the retired depth_to_normal service (their include path
 #                                 points at a graphics_hub/ directory that no longer exists); they
 #                                 need the gfx_normal_compat.h normals and the layout-key pipeline
 #                                 rebuild first.
@@ -64,6 +73,5 @@ add_subdirectory(mods/deferred_fog)
 #                                 this pin.
 # Re-enable them one at a time.
 # add_subdirectory(mods/celestial_orbit)
-# add_subdirectory(mods/ssilvb)
 # add_subdirectory(mods/realtime_sun_shadows)
 # add_subdirectory(mods/effect_remover)
