@@ -72,6 +72,9 @@ def main():
         for value in [
             "backend.wasPresetChosen=true",
             "backend.skipPreLaunchUI=true",
+            "video.rememberWindowSize=true",
+            "video.lastWindowWidth=2560",
+            "video.lastWindowHeight=1440",
             "game.internalResolutionScale=0",
             prefix + "captureMode=true",
             prefix + "quality=" + ("0" if args.cheap else "2"),
