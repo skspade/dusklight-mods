@@ -26,7 +26,7 @@ The grass test reprojects world points into the preceding analytic depth buffer.
 
 ## Rendering and settings
 
-Use **Open Controls** in the SSILVB mod pane. Bounce Intensity sets strength, Radius sets the search radius, Quality sets slices and steps, and Temporal Blend sets the equivalent number of samples accumulated per covered pixel. Normal uses four slices with six steps per side. The cheapest preset uses two slices with three steps. Half Resolution and one denoise pass are the defaults. Raw GI, Denoised GI and History rejection show the sampling output, spatial result and depth acceptance decision. White indicates rejected history on geometry.
+Use **Open Controls** in the SSILVB mod pane. Bounce Intensity sets strength, Radius sets the search radius, Quality sets slices and steps, and Temporal Blend sets the equivalent number of samples accumulated per covered pixel. High, the default, uses four slices with six steps per side. Low uses two slices with three steps. Half Resolution and one denoise pass are the defaults. Raw GI, Denoised GI and History rejection show the sampling output, spatial result and depth acceptance decision. White indicates rejected history on geometry.
 
 The renderer supplies encoded view-space normals and acquires the normal attachment one frame after its first request. SSILVB waits for it and rebuilds its draw pipeline when the live attachment layout changes. Each history tap must independently agree with reprojected view-space depth. Its surviving footprint controls the history weight. Missing half-resolution samples with no matching depth contribute neutral indirect light.
 

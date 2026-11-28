@@ -365,8 +365,65 @@ def check_reprojection(chain, x, prev, frame):
     return int(exposed.sum()), int(same.sum())
 
 
+def check_mixed_history(device):
+    # A half-pixel pan places the old bilinear footprint astride two surfaces.
+    # Green belongs exclusively to the distant surface. Any green surviving at
+    # the test pixel is a leak, even if the rejection visualization looks right.
+    chain = Chain(device)
+    z = 200.0
+    depth = NEAR * (FAR / z - 1) / (FAR - NEAR)
+    chain.upload(chain.depth, np.full((HEIGHT, WIDTH), depth, "f4"))
+    old_depth = np.full((HEIGHT, WIDTH), z, "f4")
+    old_depth[:, 101:] = z + 80
+    old_color = np.zeros((HEIGHT, WIDTH, 4), "f2")
+    old_color[:, :101, 0] = 0.3
+    old_color[:, 101:, 1] = 1
+    old_color[..., 3] = 1
+    chain.upload(chain.hist[0], old_color)
+    chain.upload(chain.zhist[0], old_depth)
+    device.queue.write_buffer(chain.u, 0, uniforms(3, z / (FX * WIDTH)))
+    pipeline = chain.pipelines["temporal_accumulate"]
+    d0 = chain.d.create_view(base_mip_level=0, mip_level_count=1)
+    group = chain.group(
+        pipeline,
+        dict(
+            enumerate(
+                [
+                    chain.denoised,
+                    chain.hist[0],
+                    d0,
+                    chain.depth,
+                    chain.hist[1],
+                    chain.u,
+                    chain.zhist[0],
+                    chain.zhist[1],
+                ]
+            )
+        ),
+    )
+    enc = device.create_command_encoder()
+    comp = enc.begin_compute_pass()
+    comp.set_pipeline(pipeline)
+    comp.set_bind_group(0, group)
+    comp.dispatch_workgroups(WIDTH // 8, HEIGHT // 8)
+    comp.end()
+    device.queue.submit([enc.finish()])
+    # An uncovered pixel blends the correct red tap with fresh neutral GI at 50% coverage.
+    result = chain.read(chain.hist[1], "f2", 4)[100, 100, :3]
+    if not np.allclose(result, [0.15, 0, 0], atol=0.001):
+        raise RuntimeError(
+            f"Mixed-depth history leaked or discarded the matching tap: {result}"
+        )
+    print(
+        "Mixed-depth pan: retained valid red and rejected foreground/background colour leakage"
+    )
+
+
 def check_goldens(output):
-    for path in sorted((Path(__file__).parent / "golden").glob("*.png")):
+    images = sorted((Path(__file__).parent / "golden").glob("*.png"))
+    if len(images) != 8:
+        raise RuntimeError("Expected eight checked-in golden images")
+    for path in images:
         actual = np.asarray(Image.open(output / path.name), dtype="f4")
         expected = np.asarray(Image.open(path), dtype="f4")
         diff = np.abs(actual - expected)
@@ -433,6 +490,7 @@ def main():
             np.abs(np.diff(raw[20:40], axis=0)).mean(),
             flush=True,
         )
+    check_mixed_history(device)
     check_goldens(args.output)
 
 
