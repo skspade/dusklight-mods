@@ -4,7 +4,9 @@ import argparse
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import time
 import tempfile
 import zipfile
 
@@ -94,8 +96,26 @@ def main():
         )
         if args.camera:
             env["SSILVB_CAMERA"] = str(args.camera.resolve())
-        # Keep the isolated save alive until the game exits.
-        subprocess.run(cmd, env=env, check=True)
+        # The host provides no quit service. Stop only the new capture process group.
+        with subprocess.Popen(cmd, env=env, start_new_session=True) as child:
+            deadline = time.monotonic() + 900
+            try:
+                while not (args.out / "complete").exists():
+                    if child.poll() is not None:
+                        raise SystemExit(
+                            f"Game exited before capture completed ({child.returncode})"
+                        )
+                    if time.monotonic() > deadline:
+                        raise SystemExit("Capture timed out; inspect the game log")
+                    time.sleep(0.25)
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        child.wait(5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
 
 
 if __name__ == "__main__":

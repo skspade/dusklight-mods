@@ -38,7 +38,7 @@ struct Uniforms {
     contrast: f32,
     temporal_alpha: f32,
     temporal_clamp_k: f32,
-    inv_far: f32,
+    reserved_depth: f32,
     radius_max: f32,     // screen-space radius cap, fraction of viewport height
     depth_bias: f32,     // self-occlusion bias, fraction toward the camera
     thick_fade: f32,     // occluder-thickness fade range, multiple of the view radius

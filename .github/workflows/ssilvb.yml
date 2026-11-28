@@ -5,6 +5,7 @@ permissions:
 jobs:
   package:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -24,6 +25,8 @@ jobs:
       - name: Validate bundled WGSL with the pinned Dawn compiler
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libx11-dev
           d=build/_deps/dawn_prebuilt-src
           g++ -std=c++20 -I"$d/include" tools/wgsl_check.cpp "$d/lib/libwebgpu_dawn.a" -ldl -lpthread -lX11 -o build/wgsl_check
           build/wgsl_check mods/ssilvb/res/*.wgsl

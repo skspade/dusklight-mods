@@ -249,7 +249,7 @@ struct SsilvbUniforms {
     float contrast;
     float temporal_alpha;
     float temporal_clamp_k;
-    float inv_far;
+    float reserved_depth;
     float radius_max;
     float depth_bias;
     float thick_fade;
@@ -1241,13 +1241,12 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     uniforms.temporal_clamp_k = percent(g_cvarTemporalClamp, 250, 100, 400);
     uniforms.velocity_scale = percent(g_cvarMotionResponse, 10, 0, 100);
     uniforms.content_thresh = percent(g_cvarContentThresh, 100, 25, 300);
-    uniforms.disocc_tol = percent(g_cvarDisoccTol, 0, 0, 20);
+    uniforms.disocc_tol = percent(g_cvarDisoccTol, 1, 0, 20);
     const bool distanceFade = get_bool_option(g_cvarDistanceFade, false);
     uniforms.fade_start = static_cast<float>(
         std::clamp<int64_t>(get_int_option(g_cvarFadeStart, 15000), 0, 200000));
     uniforms.fade_end = static_cast<float>(
         std::clamp<int64_t>(get_int_option(g_cvarFadeEnd, 40000), 500, 200000));
-    uniforms.inv_far = camera.far_plane > 1.0f ? 1.0f / camera.far_plane : 1.0f / 200000.0f;
     // Calibration aid for the world-unit distance settings above: log the stage's far plane
     // whenever it changes materially (once per change, not per frame).
     if (camera.far_plane > 1.0f &&
@@ -1274,8 +1273,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     // The environment probe supersedes the sky-only ambient: when it is on, skyLight only
     // controls whether the measured sky fills the probe's up axis. When it is off, the older
     // sky-only path runs unchanged, so turning the probe off restores the previous look exactly.
-    const bool envProbe = get_bool_option(g_cvarEnvProbe, true);
-    const bool skyLight = get_bool_option(g_cvarSkyLight, true);
+    const bool envProbe = get_bool_option(g_cvarEnvProbe, false);
+    const bool skyLight = get_bool_option(g_cvarSkyLight, false);
     uniforms.flags = (temporal ? 1u : 0u) | (g_historyValid ? 2u : 0u) |
         (distanceFade ? 4u : 0u) | (giEnabled ? 8u : 0u) | (aoApply ? 16u : 0u) |
         (bounceWhite ? 32u : 0u) | (emissiveBounce ? 64u : 0u) | (skyLight ? 128u : 0u) |
@@ -1295,7 +1294,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     computePayload.sceneNormal = normal;
     computePayload.views = g_targets.views;
     const uint32_t denoisePasses =
-        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDenoisePasses, 2), 0, 3));
+        static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDenoisePasses, 1), 0, 3));
     computePayload.uniform_offset = uniformRange.offset;
     computePayload.uniform_size = uniformRange.size;
     computePayload.chainSize = (width << 16) | height;
@@ -1748,8 +1747,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         {"giEnabled", true, &g_cvarGiEnabled},
         {"bounceWhite", false, &g_cvarBounceWhite},
         {"emissiveBounce", false, &g_cvarEmissiveBounce},
-        {"skyLight", true, &g_cvarSkyLight},
-        {"envProbe", true, &g_cvarEnvProbe},
+        {"skyLight", false, &g_cvarSkyLight},
+        {"envProbe", false, &g_cvarEnvProbe},
         {"aoApply", false, &g_cvarAoApply},
         {"temporal", true, &g_cvarTemporal},
         {"distanceFade", false, &g_cvarDistanceFade},

@@ -38,7 +38,7 @@ def uniforms(frame, delta):
             1.5,
             1 / 8,
             2.5,
-            1 / FAR,
+            0,
             0.4,
             0.004,
             1.5,
