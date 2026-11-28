@@ -1,0 +1,38 @@
+name: Dusklight v2.0.3 profiling host
+on:
+  push:
+    paths: ['.github/workflows/ssilvb-profile.yml']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: TwilitRealm/dusklight
+          ref: 40457c6adb381928e4b5fef6ed459ed291edd5e2
+          fetch-depth: 0
+          submodules: recursive
+      - name: Install upstream build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get -y install ninja-build clang lld mold openssl libcurl4-openssl-dev \
+            zlib1g-dev libglu1-mesa-dev libdbus-1-dev libvulkan-dev libxi-dev libxrandr-dev libasound2-dev \
+            libpulse-dev libudev-dev libpng-dev libncurses5-dev libx11-xcb-dev libfreetype-dev \
+            libxinerama-dev libxcursor-dev python3-markupsafe libgtk-3-dev libssl-dev \
+            libxss-dev libfuse2 libusb-1.0-0-dev libdecor-0-dev libpipewire-0.3-dev libunwind-dev
+      - uses: mozilla-actions/sccache-action@v0.0.10
+      - name: Build the tagged source with GPU timestamp support
+        run: |
+          cmake --preset x-linux-ci-gcc -DTRACY_ENABLE=ON -DTRACY_ON_DEMAND=ON
+          cmake --build --preset x-linux-ci-gcc
+      - name: Package the profiling executable
+        run: |
+          grep -aFq 'GPU profiler timestamps' build/install/dusklight
+          APP_VERSION=v2.0.3-ssilvb-profile ci/build-appimage.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dusklight-v2.0.3-profile-linux-x86_64
+          path: build/install/Dusklight-*.AppImage
+          if-no-files-found: error
