@@ -2,9 +2,11 @@
 
 import argparse
 import csv
+import json
 from pathlib import Path
 import re
 import sys
+import struct
 
 import numpy as np
 import png
@@ -70,9 +72,42 @@ def reference(directory, frames, phases):
     return total
 
 
+def verify_timing_capture(visual, timing):
+    if not (timing / "complete").is_file():
+        raise ValueError("Profiling capture has no completion marker")
+    for capture in (visual, timing):
+        config = json.loads((capture / "settings.json").read_text())
+        if (
+            not {"slot", "quality", "save_sha256", "mods"} <= config.keys()
+            or not config["mods"]
+        ):
+            raise ValueError(f"Incomplete capture settings in {capture}")
+        if capture == visual:
+            expected = config
+        elif config != expected:
+            raise ValueError(
+                "Visual and timing runs used different save, slot, quality or mods"
+            )
+    for name in ("camera.txt", "device.txt"):
+        if (visual / name).read_bytes() != (timing / name).read_bytes():
+            raise ValueError(f"Visual and timing captures differ in {name}")
+    for frame in FRAMES:
+        with (timing / f"{frame:04d}-final.png").open("rb") as image:
+            h = image.read(24)
+        if (
+            len(h) != 24
+            or h[:16] != bytes.fromhex("89504E470D0A1A0A0000000D49484452")
+            or struct.unpack(">II", h[16:24]) != SIZE
+        ):
+            raise ValueError(f"Timing frame {frame} is not a 2560x1440 PNG")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--timing-from", type=Path, help="Matched profiling run for the GPU timing row"
+    )
     args = parser.parse_args()
     directory = args.directory
     results = []
@@ -101,7 +136,10 @@ def main():
         if any(p not in range(4) for p in phases.values()):
             raise ValueError("Invalid jitter phase")
         try:
-            times = np.array(list(rows(directory, "gpu.csv", float).values()))
+            timing = args.timing_from or directory
+            if args.timing_from:
+                verify_timing_capture(directory, timing)
+            times = np.array(list(rows(timing, "gpu.csv", float).values()))
             if (times <= 0).any():
                 raise ValueError("Nonpositive timestamp delta")
             check("GPU time p95 (ms), 2560x1440", np.percentile(times, 95), 2.0)

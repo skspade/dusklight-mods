@@ -1,6 +1,8 @@
 """Launch a v2.0.3 debug capture on Linux using an isolated copy of the supplied save."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -99,6 +101,15 @@ def main():
         )
         if args.camera:
             env["SSILVB_CAMERA"] = str(args.camera.resolve())
+        settings = {
+            "slot": args.slot,
+            "quality": "low" if args.cheap else "high",
+            "save_sha256": hashlib.sha256(data).hexdigest(),
+            "mods": {
+                mod.name: hashlib.sha256(mod.read_bytes()).hexdigest()
+                for mod in sorted(args.mods.glob("*.dusk"))
+            },
+        }
         # The host provides no quit service. Stop only the new capture process group.
         with subprocess.Popen(cmd, env=env, start_new_session=True) as child:
             deadline = time.monotonic() + 900
@@ -119,6 +130,7 @@ def main():
                     except subprocess.TimeoutExpired:
                         os.killpg(child.pid, signal.SIGKILL)
                         child.wait()
+        (args.out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
 
 
 if __name__ == "__main__":
